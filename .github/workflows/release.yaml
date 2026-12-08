@@ -361,8 +361,14 @@ jobs:
 
           TAG="${{ needs.package.outputs.tag }}"
 
+          # Links and the image name follow the repository that runs the release,
+          # so a fork publishes links to its own assets. GHCR names are lowercase.
+          OWNER="${GITHUB_REPOSITORY_OWNER,,}"
+
           sed \
-            "s/{{TAG}}/${TAG}/g" \
+            -e "s/{{TAG}}/${TAG}/g" \
+            -e "s#{{REPOSITORY}}#${GITHUB_REPOSITORY}#g" \
+            -e "s#{{OWNER}}#${OWNER}#g" \
             .github/release-body.md \
             > "$RUNNER_TEMP/release-body.md"
 

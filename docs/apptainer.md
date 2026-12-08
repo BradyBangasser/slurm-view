@@ -92,6 +92,14 @@ The launcher finds `squeue` on your `PATH` and binds, read-only unless noted:
 
 Paths that do not exist are skipped. Add anything else, such as a munge socket configured elsewhere or libraries outside `/usr`, with `SLURMVIEW_EXTRA_BINDS=src[:dst[:opts]],...`.
 
+### Troubleshooting
+
+`failed to connect to dbus ... /run/user/<uid>/bus: no such file or directory` means the shell has `DBUS_SESSION_BUS_ADDRESS` set, but no user session bus runs on this node. That is common inside Slurm jobs and after `su` or `sudo`. Apptainer uses the bus to put an instance in its own cgroup. The launcher drops the variable when its socket is missing; with plain `apptainer`, `unset DBUS_SESSION_BUS_ADDRESS` first. Only `apptainer instance stats` is lost.
+
+`initdb: error: could not look up effective user ID` means the image cannot see your account. The image's PostgreSQL and Valkey read only `/etc/passwd` and `/etc/group`, while directory accounts (LDAP, Active Directory through SSSD) are not in those files. The launcher binds copies of them with your user and group added, in `${TMPDIR:-/tmp}/slurm-view-accounts-<uid>`. With plain `apptainer`, bind such copies over `/etc/passwd` and `/etc/group` yourself.
+
+An instance started inside a Slurm job stops when the job ends. Run the service on a login or service node, or under systemd as below.
+
 ## Permanent deployment
 
 `apptainer instance` processes can be stopped when their owner logs out. For a long-running service, run the launcher in the foreground under systemd as the service account:

@@ -43,6 +43,50 @@ add_bind() {
     binds+=("$path:$path:$opts")
 }
 
+# The host's Slurm tools use glibc, which resolves users through
+# /etc/nsswitch.conf and SSSD. The image's PostgreSQL and Valkey use musl,
+# which reads only /etc/passwd and /etc/group: initdb and postgres stop when
+# the current user is not in them, as with directory (LDAP, AD) accounts.
+# Bind the host's files, or copies with the current user and group added.
+account_files() {
+    local uid gid dir
+    uid=$(id -u)
+    gid=$(id -g)
+    if has_id passwd 3 "$uid" && has_id group 3 "$gid"; then
+        add_bind /etc/passwd
+        add_bind /etc/group
+        return
+    fi
+
+    # Node-local, not $HOME: with root-squashed NFS homes, Apptainer may be
+    # unable to bind files from there. Only this user may write the directory.
+    dir=${TMPDIR:-/tmp}/slurm-view-accounts-$uid
+    mkdir -p -m 0755 "$dir"
+    [[ -d $dir && ! -L $dir && -O $dir ]] ||
+        die "$dir is not a directory owned by you; remove it or set TMPDIR"
+    with_entry passwd 3 "$uid" "$dir"
+    with_entry group 3 "$gid" "$dir"
+    binds+=("$dir/passwd:/etc/passwd:ro" "$dir/group:/etc/group:ro")
+}
+
+has_id() {
+    # has_id DB FIELD ID: whether /etc/DB has an entry with ID in FIELD.
+    [[ -r /etc/$1 ]] && awk -F: -v f="$2" -v id="$3" '$f == id { found = 1 } END { exit !found }' "/etc/$1"
+}
+
+with_entry() {
+    # with_entry DB FIELD ID DIR: write DIR/DB, the host's /etc/DB plus the
+    # entry for ID that getent resolves through NSS, when /etc/DB lacks it.
+    local db=$1 tmp
+    tmp=$(mktemp "$4/$db.XXXXXX")
+    {
+        [[ ! -r /etc/$db ]] || cat "/etc/$db"
+        has_id "$db" "$2" "$3" || getent "$db" "$3" || true
+    } >"$tmp"
+    chmod 0644 "$tmp"
+    mv -f "$tmp" "$4/$db"
+}
+
 collect_binds() {
     local squeue prefix
     squeue=$(command -v squeue) ||
@@ -67,7 +111,8 @@ collect_binds() {
 
     # Name lookups and the dynamic loader's view of the host.
     local file
-    for file in /etc/passwd /etc/group /etc/nsswitch.conf /etc/ld.so.cache; do
+    account_files
+    for file in /etc/nsswitch.conf /etc/ld.so.cache; do
         add_bind "$file"
     done
     add_bind /var/lib/sss rw
@@ -97,6 +142,22 @@ find_apptainer() {
         die "apptainer is not installed or not on PATH"
 }
 
+# Apptainer places instances in a systemd cgroup through the user's D-Bus
+# session when DBUS_SESSION_BUS_ADDRESS is set. Shells in Slurm jobs, su or
+# sudo often inherit an address whose socket does not exist on this node, and
+# instance start then fails. Without the variable Apptainer skips the cgroup,
+# which only disables `apptainer instance stats`.
+drop_dead_session_bus() {
+    local address=${DBUS_SESSION_BUS_ADDRESS:-} socket
+    [[ $address == unix:path=* ]] || return 0
+    socket=${address#unix:path=}
+    socket=${socket%%,*}
+    if [[ ! -S $socket ]]; then
+        echo "slurm-view-rpc: ignoring DBUS_SESSION_BUS_ADDRESS: no session bus at $socket" >&2
+        unset DBUS_SESSION_BUS_ADDRESS
+    fi
+}
+
 need_image() {
     [[ -f $image ]] || die "image not found: $image (pass --image or set SLURMVIEW_SIF)"
 }
@@ -122,7 +183,10 @@ command=${1:-}
 shift
 
 case $command in
-    start | run | exec | stop | status) find_apptainer ;;
+    start | run | exec | stop | status)
+        find_apptainer
+        drop_dead_session_bus
+        ;;
 esac
 
 case $command in
